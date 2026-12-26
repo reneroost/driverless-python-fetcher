@@ -85,6 +85,14 @@ Chrome cannot use embedded credentials for an HTTP proxy. _AsyncProxyForwarder
 starts a local CONNECT tunnel per fetch that injects Proxy-Authorization towards
 DataImpulse, and the context uses it as its proxy. Stopped after the fetch.
 
+The proxy is also what keeps a page away from this host, where news-scraper and
+news-backend listen on loopback without a login. By default Chrome skips the
+proxy for loopback and link-local addresses, so a publisher's redirect or script
+reached them, and a redirect's internal answer came back as the page.
+PROXY_BYPASS_LIST takes that exception away. A fetch without a proxy_url has no
+such protection; news-scraper always sends one. After a zendriver or Chrome
+upgrade, check with news-scraper's bench/loopback.py.
+
 ENDPOINTS
 ---------
   POST /api/v1/fetch            — fetch a URL
@@ -129,6 +137,9 @@ _SHUTDOWN_GRACE_SECONDS = 3
 
 # Recycle Chrome after this many fetches, so per-process growth stays bounded.
 BROWSER_RECYCLE_AFTER_FETCHES = 50
+
+# Chrome's own token for "no exception for loopback and link-local" (PROXY HANDLING).
+PROXY_BYPASS_LIST = ["<-loopback>"]
 
 # The proxy's exit IP and its timezone, asked through the proxy itself.
 EXIT_GEO_URL             = "http://ip-api.com/json?fields=status,message,query,timezone"
@@ -532,7 +543,7 @@ async def _execute_fetch(browser, req: NoDriverFetchRequest) -> NoDriverFetchRes
             local_proxy = forwarder.proxy_server
 
         # ── 2. Isolated context with its own proxy and cookie jar ────────────
-        tab = await browser.create_context(proxy_server=local_proxy)
+        tab = await browser.create_context(proxy_server=local_proxy, proxy_bypass_list=PROXY_BYPASS_LIST)
 
         # ── 3. Main-frame document responses, in arrival order ───────────────
         main_frame = str(tab.target.target_id)  # a top-level target's main frame id is its target id
