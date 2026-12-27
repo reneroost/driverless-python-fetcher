@@ -108,7 +108,6 @@ import json
 import logging
 import os
 import random
-import signal
 import urllib.request
 from contextlib import asynccontextmanager
 from enum import Enum
@@ -131,9 +130,6 @@ log = logging.getLogger(__name__)
 
 MAX_CONCURRENT_FETCHES  = 1
 DEFAULT_TIMEOUT_SECONDS = 30
-
-# How long to wait for Chrome to terminate gracefully before SIGKILL.
-_SHUTDOWN_GRACE_SECONDS = 3
 
 # Recycle Chrome after this many fetches, so per-process growth stays bounded.
 BROWSER_RECYCLE_AFTER_FETCHES = 50
@@ -258,29 +254,20 @@ async def _launch_browser() -> None:
 
 async def _close_browser() -> None:
     """
-    Stops Chrome and makes sure the OS process is gone: browser.stop() closes
-    the CDP connection and terminates Chrome, but the process can outlive the
-    call, so it is signalled and reaped here too.
+    Kills Chrome, so that whatever still waits for it fails, and clears up after it.
+    Asking it to close would wait for ever on a Chrome that is stuck, and there is
+    nothing to save: every fetch has its own context, thrown away at its end.
     """
     browser = _state.pop("browser", None)
     if browser is None:
         return
-    process = getattr(browser, "_process", None)
+    browser._process.kill()
+    await asyncio.to_thread(browser._process.wait)
     try:
-        await browser.stop()
+        # Its temporary profile. Bounded, as it writes to a connection that has just been cut.
+        await asyncio.wait_for(browser.stop(), timeout=2)
     except Exception as exc:
-        log.warning("browser.stop() raised: %s", exc)
-    if process is not None and process.poll() is None:
-        try:
-            process.send_signal(signal.SIGTERM)
-            await asyncio.wait_for(asyncio.to_thread(process.wait), timeout=_SHUTDOWN_GRACE_SECONDS)
-        except asyncio.TimeoutError:
-            log.warning("Chrome did not exit within %ds after SIGTERM — sending SIGKILL.",
-                        _SHUTDOWN_GRACE_SECONDS)
-            process.kill()
-            await asyncio.to_thread(process.wait)
-        except Exception as exc:
-            log.error("Unexpected error while stopping Chrome: %s", exc)
+        log.warning("browser.stop() failed: %s", _first_line(exc))
 
 
 def _browser_alive(browser) -> bool:
@@ -789,9 +776,19 @@ async def execute_fetch(req: NoDriverFetchRequest) -> NoDriverFetchResponse:
         except Exception as exc:
             log.exception("Could not relaunch the browser: %s", exc)
             raise HTTPException(status_code=503, detail="Browser not available") from exc
+        # The deadline inside bounds every wait; this bounds a CDP call that never answers. Java gives up
+        # at +5 s.
+        limit = req.timeout_seconds + 2
+        fetch = asyncio.create_task(_execute_fetch(browser, req))
+        done, _ = await asyncio.wait({fetch}, timeout=limit)
+        if not done:
+            log.error("Not done after %d s, killing the browser: %s", limit, req.url)
+            fetch.cancel()
+            await _close_browser()
+            await asyncio.gather(fetch, return_exceptions=True)
+            return NoDriverFetchResponse(status_code=0, error=f"not done after {limit} s")
         try:
-            # The deadline inside bounds every wait; this bounds a CDP call that never answers.
-            return await asyncio.wait_for(_execute_fetch(browser, req), timeout=req.timeout_seconds + 2)
+            return fetch.result()
         except Exception as exc:
             log.exception("zendriver fetch failed for %s: %s", req.url, exc)
             return NoDriverFetchResponse(status_code=0, error=_first_line(exc))
