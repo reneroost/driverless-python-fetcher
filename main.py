@@ -108,9 +108,11 @@ import json
 import logging
 import os
 import random
+import signal
 import urllib.request
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from enum import Enum
+from pathlib import Path
 from urllib.parse import urlparse
 
 import uvicorn
@@ -252,6 +254,18 @@ async def _launch_browser() -> None:
              config.headless, config.browser_executable_path)
 
 
+def _kill_tree(pid: int) -> None:
+    """Kills a process and all it has started. A stuck one outlives its parent, with its memory and connections."""
+    children: list[str] = []
+    for listing in Path(f"/proc/{pid}/task").glob("*/children"):
+        with suppress(FileNotFoundError, ProcessLookupError):  # that thread has just ended
+            children += listing.read_text().split()
+    with suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
+    for child in children:
+        _kill_tree(int(child))
+
+
 async def _close_browser() -> None:
     """
     Kills Chrome, so that whatever still waits for it fails, and clears up after it.
@@ -261,7 +275,7 @@ async def _close_browser() -> None:
     browser = _state.pop("browser", None)
     if browser is None:
         return
-    browser._process.kill()
+    _kill_tree(browser._process.pid)
     await asyncio.to_thread(browser._process.wait)
     try:
         # Its temporary profile. Bounded, as it writes to a connection that has just been cut.
