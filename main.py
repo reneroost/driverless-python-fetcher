@@ -51,8 +51,7 @@ PER FETCH
    session the page will use. Production exits are random, so the region
    timezone Java sends would contradict the IP; it is used only without a
    proxy. If the lookup fails, the fetch fails and Java retries on a fresh exit.
-2. A new browser context with its own proxy (the local forwarder below) and
-   cookie jar.
+2. A new browser context with its own proxy (PROXY HANDLING) and cookie jar.
 3. Network events: the main document's real status, headers and body come from
    CDP, not from the page.
 4. Page.navigate with the referrer, so Chrome itself sets Referer and a
@@ -81,9 +80,10 @@ BROWSER_RECYCLE_AFTER_FETCHES fetches.
 
 PROXY HANDLING
 --------------
-Chrome cannot use embedded credentials for an HTTP proxy. _AsyncProxyForwarder
-starts a local CONNECT tunnel per fetch that injects Proxy-Authorization towards
-DataImpulse, and the context uses it as its proxy. Stopped after the fetch.
+Chrome cannot log in to a proxy by itself, so zendriver gives each context a small
+local proxy that adds the login and passes everything on. Chrome closes its
+connections with the context; the local listener stays, idle, until the browser is
+recycled.
 
 The proxy is also what keeps a page away from this host, where news-scraper and
 news-backend listen on loopback without a login. By default Chrome skips the
@@ -113,7 +113,6 @@ import urllib.request
 from contextlib import asynccontextmanager, suppress
 from enum import Enum
 from pathlib import Path
-from urllib.parse import urlparse
 
 import uvicorn
 import zendriver as nodriver
@@ -531,22 +530,17 @@ async def _execute_fetch(browser, req: NoDriverFetchRequest) -> NoDriverFetchRes
     deadline = loop.time() + req.timeout_seconds
     referrer = _REFERRER_URL[_resolve_referrer_hint(req.referrer_hint)]
 
-    forwarder: _AsyncProxyForwarder | None = None
-    tab:       nodriver.Tab | None         = None
+    tab: nodriver.Tab | None = None
     try:
-        # ── 1. Exit timezone + local proxy forwarder ─────────────────────────
+        # ── 1. Exit timezone ─────────────────────────────────────────────────
         timezone = req.timezone_id
-        local_proxy: str | None = None
         if req.proxy_url:
             timezone = await asyncio.wait_for(
                 asyncio.to_thread(_exit_timezone, req.proxy_url),
                 timeout=min(EXIT_GEO_TIMEOUT_SECONDS, max(_remaining(deadline), 1)))
-            forwarder = _AsyncProxyForwarder(req.proxy_url)
-            await forwarder.start()
-            local_proxy = forwarder.proxy_server
 
         # ── 2. Isolated context with its own proxy and cookie jar ────────────
-        tab = await browser.create_context(proxy_server=local_proxy, proxy_bypass_list=PROXY_BYPASS_LIST)
+        tab = await browser.create_context(proxy_server=req.proxy_url, proxy_bypass_list=PROXY_BYPASS_LIST)
 
         # ── 3. Main-frame document responses, in arrival order ───────────────
         main_frame = str(tab.target.target_id)  # a top-level target's main frame id is its target id
@@ -625,148 +619,6 @@ async def _execute_fetch(browser, req: NoDriverFetchRequest) -> NoDriverFetchRes
                         nodriver.cdp.target.dispose_browser_context(browser_context_id=context_id))
                 except Exception as exc:
                     log.debug("Context %s already disposed: %s", context_id, exc)
-        if forwarder is not None:
-            try:
-                await forwarder.stop()
-            except Exception as exc:
-                log.warning("Error stopping proxy forwarder: %s", exc)
-
-
-class _AsyncProxyForwarder:
-    """
-    Minimal asyncio HTTP CONNECT tunnel for authenticated upstream proxies.
-
-    Chrome silently ignores embedded credentials for HTTP proxies. This
-    forwarder accepts unauthenticated CONNECT requests from Chrome on a random
-    localhost port and re-issues them to the upstream DataImpulse proxy with a
-    Proxy-Authorization header injected. One per fetch; stopped after it.
-    """
-
-    _BUFFER_SIZE = 65536
-    _CONNECT_TIMEOUT = 10.0
-
-    def __init__(self, upstream_url: str) -> None:
-        parsed              = urlparse(upstream_url)
-        self._upstream_host = parsed.hostname or ""
-        self._upstream_port = parsed.port or 8080
-        self._auth_header: str | None = None
-        if parsed.username and parsed.password:
-            from urllib.parse import unquote
-            creds = f"{unquote(parsed.username)}:{unquote(parsed.password)}"
-            self._auth_header = "Basic " + base64.b64encode(creds.encode()).decode()
-        self._server: asyncio.Server | None = None
-        self._local_port: int = 0
-        self._writers: set[asyncio.StreamWriter] = set()
-
-    async def start(self) -> None:
-        self._server = await asyncio.start_server(self._handle_connection, "127.0.0.1", 0)
-        self._local_port = self._server.sockets[0].getsockname()[1]
-
-    async def stop(self) -> None:
-        """
-        Closes the listener and every tunnel still open. Chrome keeps its proxy
-        tunnels alive after the tab closes, and since Python 3.12
-        Server.wait_closed() waits for all of them — so without closing them
-        here, stop() hung until the fetch's whole budget ran out.
-        """
-        if self._server is None:
-            return
-        self._server.close()
-        for writer in list(self._writers):
-            try:
-                writer.close()
-            except Exception:
-                pass
-        try:
-            await asyncio.wait_for(self._server.wait_closed(), timeout=2)
-        except asyncio.TimeoutError:
-            log.debug("Proxy forwarder still had connections after close")
-        self._server = None
-
-    @property
-    def proxy_server(self) -> str:
-        return f"http://127.0.0.1:{self._local_port}"
-
-    async def _handle_connection(self, client_reader: asyncio.StreamReader,
-                                 client_writer: asyncio.StreamWriter) -> None:
-        """
-        Reads Chrome's CONNECT, re-issues it to the upstream proxy with
-        Proxy-Authorization, and pipes bytes both ways once the upstream accepts.
-        """
-        self._writers.add(client_writer)
-        try:
-            request_line = await client_reader.readline()
-            if not request_line:
-                return
-            while True:
-                header_line = await client_reader.readline()
-                if header_line in (b"\r\n", b"\n", b""):
-                    break
-
-            parts = request_line.decode(errors="replace").split()
-            if len(parts) < 2 or parts[0].upper() != "CONNECT":
-                client_writer.write(b"HTTP/1.1 400 Bad Request\r\n\r\n")
-                await client_writer.drain()
-                return
-            host_port = parts[1]
-
-            try:
-                up_reader, up_writer = await asyncio.wait_for(
-                    asyncio.open_connection(self._upstream_host, self._upstream_port),
-                    timeout=self._CONNECT_TIMEOUT)
-            except (asyncio.TimeoutError, OSError) as exc:
-                log.warning("Upstream proxy connection failed: %s", exc)
-                client_writer.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-                await client_writer.drain()
-                return
-
-            connect_lines = [f"CONNECT {host_port} HTTP/1.1\r\n", f"Host: {host_port}\r\n"]
-            if self._auth_header:
-                connect_lines.append(f"Proxy-Authorization: {self._auth_header}\r\n")
-            connect_lines.append("\r\n")
-            up_writer.write("".join(connect_lines).encode())
-            await up_writer.drain()
-
-            upstream_response = await up_reader.readline()
-            while True:
-                line = await up_reader.readline()
-                if line in (b"\r\n", b"\n", b""):
-                    break
-            if b"200" not in upstream_response:
-                log.warning("Upstream proxy rejected CONNECT: %s",
-                            upstream_response.decode(errors="replace").strip())
-                client_writer.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-                await client_writer.drain()
-                up_writer.close()
-                return
-
-            self._writers.add(up_writer)
-            client_writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            await client_writer.drain()
-            await asyncio.gather(self._pipe(client_reader, up_writer),
-                                 self._pipe(up_reader, client_writer),
-                                 return_exceptions=True)
-        except Exception as exc:
-            log.debug("CONNECT handler error: %s", exc)
-        finally:
-            self._writers.discard(client_writer)
-            try:
-                client_writer.close()
-            except Exception:
-                pass
-
-    async def _pipe(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            while data := await reader.read(self._BUFFER_SIZE):
-                writer.write(data)
-                await writer.drain()
-        except Exception:
-            pass
-        finally:
-            try:
-                writer.close()
-            except Exception:
-                pass
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
