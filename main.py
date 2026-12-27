@@ -204,7 +204,9 @@ class NoDriverFetchRequest(BaseModel):
 class NoDriverFetchResponse(BaseModel):
     html:        str | None = None
     final_url:   str | None = None
+    # The site's status; 0 when no answer of it arrived, and then error says why.
     status_code: int
+    error:       str | None = None
 
 
 # ── Application state ─────────────────────────────────────────────────────────
@@ -768,12 +770,17 @@ class _AsyncProxyForwarder:
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
+def _first_line(exc: BaseException) -> str:
+    """The exception's type and first line, for the Java log; a driver's message goes on with its own call log."""
+    return f"{type(exc).__name__}: {(str(exc).splitlines() or [''])[0]}"
+
+
 @app.post("/api/v1/fetch", response_model=NoDriverFetchResponse)
 async def execute_fetch(req: NoDriverFetchRequest) -> NoDriverFetchResponse:
     """
     Fetches a URL in a fresh Chrome context. The semaphore mirrors the Java
     BrowserSidecarFetcher's Semaphore(1). Execution failures return
-    status_code=502 in the body, so Java's retry path handles them; a browser
+    status_code=0 and the error in the body, so Java's retry path handles them; a browser
     that cannot be relaunched is a 503, which Java counts against the sidecar.
     """
     async with _fetch_semaphore:
@@ -787,7 +794,7 @@ async def execute_fetch(req: NoDriverFetchRequest) -> NoDriverFetchResponse:
             return await asyncio.wait_for(_execute_fetch(browser, req), timeout=req.timeout_seconds + 2)
         except Exception as exc:
             log.exception("zendriver fetch failed for %s: %s", req.url, exc)
-            return NoDriverFetchResponse(html=None, final_url=None, status_code=502)
+            return NoDriverFetchResponse(status_code=0, error=_first_line(exc))
 
 
 @app.get("/api/v1/browser-version")
