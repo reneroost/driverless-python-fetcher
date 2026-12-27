@@ -1,0 +1,14 @@
+# What main.py imports. requirements.txt is made from this file, with every indirect
+# dependency and the hashes pip checks. After a change here:
+#
+#   uv pip compile requirements.in -o requirements.txt --python-version 3.12 --generate-hashes
+#
+# It keeps the versions requirements.txt already has. --upgrade-package <name> moves one,
+# --upgrade all.
+#
+# zendriver: main.py drives CDP directly and relies on internals checked against this release
+# (create_context, handler domain re-enabling, the headless UA patch).
+fastapi==0.115.14
+pydantic==2.13.4
+uvicorn==0.34.3
+zendriver==0.17.1
