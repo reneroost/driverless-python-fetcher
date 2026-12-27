@@ -17,7 +17,8 @@
 #   - TasksMax: Chrome and the display ran ~176 threads, peaking at 235 across all runs.
 #   - Memory: ~0.66 GB median, 0.76 GB peak for the whole tree (0.87 GB before images were
 #     blocked), with Chrome recycled every 50 fetches. MemoryMax is the hard ceiling, at which the
-#     cgroup kills Chrome and the next fetch relaunches it.
+#     kernel kills Chrome and the next fetch relaunches it. That needs OOMPolicy=continue: by default
+#     systemd stops the whole service when the kernel kills one of its processes.
 
 [Unit]
 Description=Driverless Python Fetcher (zendriver, headed Chrome)
@@ -35,6 +36,7 @@ PrivateTmp=yes
 
 MemoryHigh=1200M
 MemoryMax=1500M
+OOMPolicy=continue
 TasksMax=512
 
 StandardOutput=journal
