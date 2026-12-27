@@ -30,7 +30,7 @@ OS packages — a real, current Chrome is the point.
 
 HEADED, NOT HEADLESS
 --------------------
-Run it headed on a virtual display (the systemd unit wraps it in xvfb-run).
+Run it headed on a virtual display (the systemd unit wraps it in xwfb-run).
 Measured 2026-10-11, headless Chrome under zendriver presents a Chrome user
 agent with NO Client Hints (no Sec-CH-UA headers, empty
 navigator.userAgentData) and an 800x600 screen. zendriver strips "Headless"
@@ -526,10 +526,10 @@ async def _execute_fetch(browser, req: NoDriverFetchRequest) -> NoDriverFetchRes
 
     tab: nodriver.Tab | None = None
     try:
-        # ── 1. Isolated context with its own proxy and cookie jar ────────────
+        # ── Isolated context with its own proxy and cookie jar ───────────────
         tab = await browser.create_context(proxy_server=req.proxy_url, proxy_bypass_list=PROXY_BYPASS_LIST)
 
-        # ── 2. Main-frame document responses, in arrival order ───────────────
+        # ── Main-frame document responses, in arrival order ──────────────────
         main_frame = str(tab.target.target_id)  # a top-level target's main frame id is its target id
         documents: list = []
 
@@ -555,7 +555,7 @@ async def _execute_fetch(browser, req: NoDriverFetchRequest) -> NoDriverFetchRes
         await _intercept(tab, referrer)
         await tab.send(nodriver.cdp.emulation.set_timezone_override(timezone_id=req.timezone_id))
 
-        # ── 3. Navigate — from the referrer's own page when there is one ─────
+        # ── Navigate — from the referrer's own page when there is one ────────
         if referrer:
             await _navigate_from(tab, referrer, req.url, deadline)
         else:
@@ -571,7 +571,7 @@ async def _execute_fetch(browser, req: NoDriverFetchRequest) -> NoDriverFetchRes
         final_url   = document.response.url or tab.url
         log.info("navigation complete  status=%d  url=%s", status_code, req.url)
 
-        # ── 4. A non-HTML document is the payload itself ─────────────────────
+        # ── A non-HTML document is the payload itself ────────────────────────
         mime = (document.response.mime_type or "").lower()
         if mime and "html" not in mime:
             body, is_base64 = await tab.send(
@@ -580,7 +580,7 @@ async def _execute_fetch(browser, req: NoDriverFetchRequest) -> NoDriverFetchRes
                 body = base64.b64decode(body).decode("utf-8", "replace")
             return NoDriverFetchResponse(html=body, final_url=final_url, status_code=status_code)
 
-        # ── 5. Dwell / selector wait ─────────────────────────────────────────
+        # ── Dwell / selector wait ────────────────────────────────────────────
         if req.wait_for_selector:
             try:
                 await asyncio.wait_for(tab.select(req.wait_for_selector),
@@ -591,7 +591,7 @@ async def _execute_fetch(browser, req: NoDriverFetchRequest) -> NoDriverFetchRes
         elif req.default_wait_millis > 0:
             await _dwell(tab, req.default_wait_millis)
 
-        # ── 6. Extract HTML, once the page has stopped changing documents ────
+        # ── Extract HTML, once the page has stopped changing documents ───────
         await _wait_until_settled(tab, documents, deadline)
         if documents[-1] is not document:
             document    = documents[-1]

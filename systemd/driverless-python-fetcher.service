@@ -1,8 +1,6 @@
 # Installed at /etc/systemd/system/driverless-python-fetcher.service on the prod host, DISABLED
-# until news-scraper switches routes to it (its FETCHERS.md is the runbook). Install or update:
-#
-#   scp systemd/driverless-python-fetcher.service hetzner-news:driverless-python-fetcher.service
-#   ssh -t hetzner-news 'sudo install -m 0644 ~/driverless-python-fetcher.service /etc/systemd/system/ && sudo systemctl daemon-reload && rm ~/driverless-python-fetcher.service'
+# until news-scraper switches routes to it. Its FETCHERS.md is the runbook, installing this file
+# included.
 #
 # Headed Chrome on a virtual display (main.py, HEADED, NOT HEADLESS). AlmaLinux 10 has no Xvfb —
 # RHEL 10 dropped the X.Org server — so the display is Xwayland on a headless weston, via
