@@ -47,11 +47,10 @@ default stands. NODRIVER_EXTRA_ARGS takes any extra Chrome flags, space-separate
 
 PER FETCH
 ---------
-1. Timezone from the exit IP: one lookup at ip-api.com through the same proxy
-   session the page will use. Production exits are random, so the region
-   timezone Java sends would contradict the IP; it is used only without a
-   proxy. If the lookup fails, the fetch fails and Java retries on a fresh exit.
-2. A new browser context with its own proxy (PROXY HANDLING) and cookie jar.
+1. A new browser context with its own proxy (PROXY HANDLING) and cookie jar.
+2. The timezone Java sends for the source's region. It rarely matches the exit's:
+   the proxy gives every connection another exit, in any country, so there is no
+   one timezone to match. A lookup would describe an exit the page does not use.
 3. Network events: the main document's real status, headers and body come from
    CDP, not from the page.
 4. Page.navigate with the referrer, so Chrome itself sets Referer and a
@@ -110,7 +109,6 @@ import os
 import random
 import shutil
 import signal
-import urllib.request
 from contextlib import asynccontextmanager, suppress
 from enum import Enum
 from pathlib import Path
@@ -146,10 +144,6 @@ BROWSER_RECYCLE_AFTER_FETCHES = 50
 
 # Chrome's own token for "no exception for loopback and link-local" (PROXY HANDLING).
 PROXY_BYPASS_LIST = ["<-loopback>"]
-
-# The proxy's exit IP and its timezone, asked through the proxy itself.
-EXIT_GEO_URL             = "http://ip-api.com/json?fields=status,message,query,timezone"
-EXIT_GEO_TIMEOUT_SECONDS = 10
 
 # Cloudflare's managed challenge answers with HTTP 403 (or 503) and an
 # interstitial a real browser solves on its own, then reloads into the page.
@@ -191,7 +185,6 @@ class NoDriverFetchRequest(BaseModel):
     Wire-format request: news-scraper's NativeBrowserFetchRequest, sent by
     BrowserSidecarFetcher.
 
-    timezone_id is used only when there is no proxy_url (see PER FETCH);
     locale_tag and accept_language are accepted and ignored, because Chrome's
     own Accept-Language stays consistent with navigator.languages and a header
     override would not.
@@ -350,16 +343,6 @@ def _resolve_referrer_hint(raw: str) -> ReferrerHint:
 
 def _remaining(deadline: float) -> float:
     return deadline - asyncio.get_running_loop().time()
-
-
-def _exit_timezone(proxy_url: str) -> str:
-    """The proxy exit's timezone, asked through the proxy. Blocking: run in a thread."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy_url}))
-    with opener.open(EXIT_GEO_URL, timeout=EXIT_GEO_TIMEOUT_SECONDS) as response:
-        data = json.loads(response.read())
-    if data.get("status") != "success" or not data.get("timezone"):
-        raise RuntimeError(f"exit geo lookup failed: {data.get('message') or data}")
-    return data["timezone"]
 
 
 async def _dwell(tab: nodriver.Tab, base_wait_ms: int) -> None:
@@ -543,17 +526,10 @@ async def _execute_fetch(browser, req: NoDriverFetchRequest) -> NoDriverFetchRes
 
     tab: nodriver.Tab | None = None
     try:
-        # ── 1. Exit timezone ─────────────────────────────────────────────────
-        timezone = req.timezone_id
-        if req.proxy_url:
-            timezone = await asyncio.wait_for(
-                asyncio.to_thread(_exit_timezone, req.proxy_url),
-                timeout=min(EXIT_GEO_TIMEOUT_SECONDS, max(_remaining(deadline), 1)))
-
-        # ── 2. Isolated context with its own proxy and cookie jar ────────────
+        # ── 1. Isolated context with its own proxy and cookie jar ────────────
         tab = await browser.create_context(proxy_server=req.proxy_url, proxy_bypass_list=PROXY_BYPASS_LIST)
 
-        # ── 3. Main-frame document responses, in arrival order ───────────────
+        # ── 2. Main-frame document responses, in arrival order ───────────────
         main_frame = str(tab.target.target_id)  # a top-level target's main frame id is its target id
         documents: list = []
 
@@ -577,9 +553,9 @@ async def _execute_fetch(browser, req: NoDriverFetchRequest) -> NoDriverFetchRes
         tab.add_handler(nodriver.cdp.network.DataReceived, _on_data)
         await tab.send(nodriver.cdp.network.enable())
         await _intercept(tab, referrer)
-        await tab.send(nodriver.cdp.emulation.set_timezone_override(timezone_id=timezone))
+        await tab.send(nodriver.cdp.emulation.set_timezone_override(timezone_id=req.timezone_id))
 
-        # ── 4. Navigate — from the referrer's own page when there is one ─────
+        # ── 3. Navigate — from the referrer's own page when there is one ─────
         if referrer:
             await _navigate_from(tab, referrer, req.url, deadline)
         else:
@@ -595,7 +571,7 @@ async def _execute_fetch(browser, req: NoDriverFetchRequest) -> NoDriverFetchRes
         final_url   = document.response.url or tab.url
         log.info("navigation complete  status=%d  url=%s", status_code, req.url)
 
-        # ── 5. A non-HTML document is the payload itself ─────────────────────
+        # ── 4. A non-HTML document is the payload itself ─────────────────────
         mime = (document.response.mime_type or "").lower()
         if mime and "html" not in mime:
             body, is_base64 = await tab.send(
@@ -604,7 +580,7 @@ async def _execute_fetch(browser, req: NoDriverFetchRequest) -> NoDriverFetchRes
                 body = base64.b64decode(body).decode("utf-8", "replace")
             return NoDriverFetchResponse(html=body, final_url=final_url, status_code=status_code)
 
-        # ── 6. Dwell / selector wait ─────────────────────────────────────────
+        # ── 5. Dwell / selector wait ─────────────────────────────────────────
         if req.wait_for_selector:
             try:
                 await asyncio.wait_for(tab.select(req.wait_for_selector),
@@ -615,7 +591,7 @@ async def _execute_fetch(browser, req: NoDriverFetchRequest) -> NoDriverFetchRes
         elif req.default_wait_millis > 0:
             await _dwell(tab, req.default_wait_millis)
 
-        # ── 7. Extract HTML, once the page has stopped changing documents ────
+        # ── 6. Extract HTML, once the page has stopped changing documents ────
         await _wait_until_settled(tab, documents, deadline)
         if documents[-1] is not document:
             document    = documents[-1]
