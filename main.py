@@ -108,6 +108,7 @@ import json
 import logging
 import os
 import random
+import shutil
 import signal
 import urllib.request
 from contextlib import asynccontextmanager, suppress
@@ -277,10 +278,12 @@ async def _close_browser() -> None:
     _kill_tree(browser._process.pid)
     await asyncio.to_thread(browser._process.wait)
     try:
-        # Its temporary profile. Bounded, as it writes to a connection that has just been cut.
+        # Bounded, as it writes to a connection that has just been cut.
         await asyncio.wait_for(browser.stop(), timeout=2)
     except Exception as exc:
         log.warning("browser.stop() failed: %s", _first_line(exc))
+    # stop() removes the temporary profile as its last step, so not when it fails.
+    await asyncio.to_thread(shutil.rmtree, browser.config.user_data_dir, ignore_errors=True)
 
 
 def _browser_alive(browser) -> bool:
