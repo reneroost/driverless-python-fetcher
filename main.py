@@ -97,7 +97,7 @@ ENDPOINTS
 ---------
   POST /api/v1/fetch            — fetch a URL
   GET  /api/v1/browser-version  — {"version": "155.0.8059.39", "major": "155"}
-  GET  /health                  — liveness probe
+  GET  /health                  — 200 while Chrome runs, else 503
 """
 
 from __future__ import annotations
@@ -132,6 +132,14 @@ log = logging.getLogger(__name__)
 
 MAX_CONCURRENT_FETCHES  = 1
 DEFAULT_TIMEOUT_SECONDS = 30
+
+# The largest page read, in unpacked bytes: what Java accepts (scraper.outbound.max-document-bytes),
+# and light-python-fetcher's limit too. Without it a 300 MB page, or a 2 MB one that unpacks to
+# 1.5 GB, filled the unit's MemoryMax and Java fetched it again.
+MAX_PAGE_BYTES = 16 * 1024 * 1024
+
+# Must match SidecarClient.ERROR_TOO_LARGE in the Java codebase, which does not retry it.
+ERROR_TOO_LARGE = "too_large"
 
 # Recycle Chrome after this many fetches, so per-process growth stays bounded.
 BROWSER_RECYCLE_AFTER_FETCHES = 50
@@ -555,7 +563,18 @@ async def _execute_fetch(browser, req: NoDriverFetchRequest) -> NoDriverFetchRes
                     and not (referrer and event.response.url.startswith(referrer))):
                 documents.append(event)
 
+        fetch    = asyncio.current_task()
+        received = 0
+
+        def _on_data(event: nodriver.cdp.network.DataReceived) -> None:
+            nonlocal received
+            if any(event.request_id == document.request_id for document in documents):
+                before, received = received, received + event.data_length
+                if before <= MAX_PAGE_BYTES < received:  # once: the clean-up must not be cancelled too
+                    fetch.cancel()
+
         tab.add_handler(nodriver.cdp.network.ResponseReceived, _on_response)
+        tab.add_handler(nodriver.cdp.network.DataReceived, _on_data)
         await tab.send(nodriver.cdp.network.enable())
         await _intercept(tab, referrer)
         await tab.send(nodriver.cdp.emulation.set_timezone_override(timezone_id=timezone))
@@ -656,6 +675,9 @@ async def execute_fetch(req: NoDriverFetchRequest) -> NoDriverFetchResponse:
             await _close_browser()
             await asyncio.gather(fetch, return_exceptions=True)
             return NoDriverFetchResponse(status_code=0, error=f"not done after {limit} s")
+        if fetch.cancelled():  # by its own size check
+            log.warning("Page over %d MB, not read: %s", MAX_PAGE_BYTES >> 20, req.url)
+            return NoDriverFetchResponse(status_code=0, error=ERROR_TOO_LARGE)
         try:
             return fetch.result()
         except Exception as exc:
@@ -681,10 +703,11 @@ async def get_browser_version() -> dict[str, str]:
 
 
 @app.get("/health")
-async def health() -> dict[str, object]:
-    """{"status": "ok"} while Chrome is up and its CDP connection open."""
-    connected = _browser_alive(_state.get("browser"))
-    return {"status": "ok" if connected else "degraded", "browser_connected": connected}
+async def health() -> dict[str, str]:
+    """200 while Chrome runs, 503 while it does not. The next fetch starts it again."""
+    if not _browser_alive(_state.get("browser")):
+        raise HTTPException(status_code=503, detail="Browser not available")
+    return {"status": "ok"}
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
